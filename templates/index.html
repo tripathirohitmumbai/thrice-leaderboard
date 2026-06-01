@@ -227,6 +227,32 @@
   }
   .profile-cats tr:last-child td { border-bottom: 0; }
 
+  /* Category radar (spider chart) — rendered as inline SVG, no library */
+  .radar-wrap { display: flex; justify-content: center; margin: 16px 0 4px; }
+  .radar { width: 100%; max-width: 300px; height: auto; overflow: visible; }
+  .radar-ring  { fill: none; stroke: rgba(0, 0, 0, 0.07); stroke-width: 1; }
+  .radar-ring-outer { stroke: rgba(0, 0, 0, 0.20); stroke-width: 1.5; }
+  .radar-spoke { stroke: rgba(0, 0, 0, 0.07); stroke-width: 1; }
+  .radar-area {
+    fill: rgba(179, 32, 59, 0.18);
+    stroke: var(--accent); stroke-width: 2; stroke-linejoin: round;
+  }
+  .radar-dot { fill: var(--accent); stroke: #fff; stroke-width: 1.5; }
+  .radar-scale { font-size: 8.5px; font-weight: 600; fill: var(--muted); opacity: 0.75; }
+  .radar-label { font-size: 11px; font-weight: 600; fill: var(--ink); }
+  /* Grow the plotted shape out from the center on open. */
+  .radar-data {
+    transform-box: view-box; transform-origin: 150px 115px;
+    animation: radar-pop 0.5s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+  }
+  @keyframes radar-pop {
+    from { transform: scale(0);   opacity: 0; }
+    to   { transform: scale(1);   opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .radar-data { animation: none; }
+  }
+
   .profile-footer {
     margin-top: 18px; padding-top: 14px;
     border-top: 1px solid var(--border);
@@ -1051,6 +1077,65 @@ function closeProfile() {
   $("profile-modal").classList.remove("open");
 }
 
+/* Inline-SVG radar chart of category averages (0–3 per question).
+   `axes` is an ordered list of category names (the same set for every player,
+   so two profiles are directly comparable); `valueByCat` maps category → avg.
+   Categories with no data plot at the center and are labelled "—". */
+function renderRadar(axes, valueByCat) {
+  const N = axes.length;
+  const MAX = 3;                          // max avg points per question
+  const cx = 150, cy = 115, R = 72;       // chart center + outer radius
+  const TAU = Math.PI * 2;
+  const ang = i => (-Math.PI / 2) + (i * TAU / N);   // start at top, go clockwise
+  const pt = (i, radius) => [cx + radius * Math.cos(ang(i)), cy + radius * Math.sin(ang(i))];
+  const xy = (i, radius) => pt(i, radius).map(n => n.toFixed(1)).join(",");
+
+  // Grid rings: inner ones faint, the outer (max=3) ring bolder so "how close
+  // to maxed" reads at a glance.
+  const rings = [1, 2, 3].map(lvl => {
+    const pts = axes.map((_, i) => xy(i, R * (lvl / MAX))).join(" ");
+    const cls = lvl === MAX ? "radar-ring radar-ring-outer" : "radar-ring";
+    return `<polygon class="${cls}" points="${pts}"></polygon>`;
+  }).join("");
+
+  const spokes = axes.map((_, i) => {
+    const [x, y] = pt(i, R);
+    return `<line class="radar-spoke" x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}"></line>`;
+  }).join("");
+
+  // Scale ticks (1 / 2 / 3) up the top spoke, just right of the line.
+  const scale = [1, 2, 3].map(lvl => {
+    const y = cy - R * (lvl / MAX);
+    return `<text class="radar-scale" x="${cx + 5}" y="${(y + 3).toFixed(1)}">${lvl}</text>`;
+  }).join("");
+
+  const clamp = v => Math.max(0, Math.min(MAX, v));
+  const dataPts = axes.map((cat, i) => xy(i, R * (clamp(valueByCat[cat] ?? 0) / MAX))).join(" ");
+  const dots = axes.map((cat, i) => {
+    const [x, y] = pt(i, R * (clamp(valueByCat[cat] ?? 0) / MAX));
+    return `<circle class="radar-dot" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3"></circle>`;
+  }).join("");
+
+  // Axis labels: category name only — exact values live in the table below.
+  const labels = axes.map((cat, i) => {
+    const [x, y] = pt(i, R + 16);
+    const c = Math.cos(ang(i)), s = Math.sin(ang(i));
+    const anchor = c > 0.25 ? "start" : c < -0.25 ? "end" : "middle";
+    const dy = s < -0.25 ? 0 : s > 0.25 ? 10 : 4;   // nudge top/bottom labels clear of the shape
+    return `<text class="radar-label" x="${x.toFixed(1)}" y="${(y + dy).toFixed(1)}" text-anchor="${anchor}">${escape(cat)}</text>`;
+  }).join("");
+
+  return `
+    <svg class="radar" viewBox="0 0 300 250" role="img" aria-label="Category averages radar chart">
+      <g class="radar-grid">${rings}${spokes}${scale}</g>
+      <g class="radar-data">
+        <polygon class="radar-area" points="${dataPts}"></polygon>
+        ${dots}
+      </g>
+      <g class="radar-labels">${labels}</g>
+    </svg>`;
+}
+
 async function renderProfile(targetName = null) {
   const body = $("profile-body");
   body.innerHTML = '<div class="empty" style="color:var(--muted);padding:24px 0;text-align:center">Loading…</div>';
@@ -1060,15 +1145,36 @@ async function renderProfile(targetName = null) {
   const wantName = (targetName || "").toLowerCase();
   const isSelf = !wantName || wantName === myName;
 
-  let u, stats;
+  let u, stats, allCats;
   if (isSelf) {
-    stats = await api("GET", "/api/me/stats");
+    [stats, allCats] = await Promise.all([
+      api("GET", "/api/me/stats"),
+      api("GET", "/api/categories"),
+    ]);
     u = currentUser;
   } else {
-    const data = await api("GET", `/api/users/${encodeURIComponent(targetName)}/stats`);
+    const [data, cats] = await Promise.all([
+      api("GET", `/api/users/${encodeURIComponent(targetName)}/stats`),
+      api("GET", "/api/categories"),
+    ]);
     u = data.user;
     stats = data.stats;
+    allCats = cats;
   }
+
+  // Radar axes: the same category set for every player (so profiles are
+  // comparable). Take the most-common categories, then sort by name so each
+  // axis sits in a stable position. Need ≥3 corners for a meaningful shape.
+  const RADAR_AXES = 5;
+  const axisCats = allCats.categories
+    .slice(0, RADAR_AXES)
+    .map(c => c.category)
+    .sort((a, b) => a.localeCompare(b));
+  const valueByCat = {};
+  for (const c of stats.per_category) valueByCat[c.category] = c.avg_pts;
+  const radarHTML = (stats.per_category.length && axisCats.length >= 3)
+    ? `<div class="radar-wrap">${renderRadar(axisCats, valueByCat)}</div>`
+    : "";
 
   const summaryHTML = `
     <div class="stats-summary">
@@ -1131,6 +1237,7 @@ async function renderProfile(targetName = null) {
     </div>
     ${summaryHTML}
     ${bestHTML}
+    ${radarHTML}
     ${catRowsHTML}
     ${footerHTML}
   `;
