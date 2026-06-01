@@ -83,6 +83,35 @@ def _today() -> str:
     return dt.date.today().isoformat()
 
 
+# How many days back a user may view/edit scores (today + 6 prior).
+HISTORY_DAYS = 7
+
+
+def _recent_dates(n: int = HISTORY_DAYS) -> list[str]:
+    """The last `n` calendar dates, today first, as ISO strings."""
+    today = dt.date.today()
+    return [(today - dt.timedelta(days=i)).isoformat() for i in range(n)]
+
+
+def _validate_score_date(date: str) -> str | None:
+    """Return an error message if `date` isn't an editable game date, else None.
+
+    Editable = a valid ISO date within the last HISTORY_DAYS days (today back
+    through today-6) and not in the future. Enforced server-side so the 7-day
+    window can't be bypassed by calling the API directly.
+    """
+    try:
+        d = dt.date.fromisoformat(date)
+    except (ValueError, TypeError):
+        return "invalid date"
+    today = dt.date.today()
+    if d > today:
+        return "cannot score a future date"
+    if (today - d).days >= HISTORY_DAYS:
+        return f"can only edit scores from the last {HISTORY_DAYS} days"
+    return None
+
+
 def _persist_game(data: dict, game_date: str) -> None:
     conn = db.connect()
     try:
@@ -366,6 +395,36 @@ def api_today():
     )
 
 
+@app.route("/api/history")
+def api_history():
+    """The last HISTORY_DAYS days for the signed-in user.
+
+    For each day returns the user's score (or null) plus that day's categories
+    (empty if the game wasn't scraped that day, e.g. server was down). One call
+    powers the History tab so it doesn't need 2×7 round trips.
+    """
+    uid = _require_user_id()
+    if uid is None:
+        return jsonify({"error": "not signed in"}), 401
+    conn = get_conn()
+    days = []
+    for date in _recent_dates():
+        game = _load_game_from_db(date)
+        questions = (
+            [{"number": q["number"], "category": q["category"]} for q in game["questions"]]
+            if game
+            else []
+        )
+        days.append(
+            {
+                "game_date": date,
+                "score": db.get_daily_score(conn, uid, date),
+                "questions": questions,
+            }
+        )
+    return jsonify({"days": days})
+
+
 @app.route("/api/score")
 def api_score_get():
     uid = _require_user_id()
@@ -383,6 +442,9 @@ def api_score_put():
         return jsonify({"error": "not signed in"}), 401
     body = request.get_json(silent=True) or {}
     date = body.get("game_date") or _today()
+    err = _validate_score_date(date)
+    if err:
+        return jsonify({"error": err}), 400
     q_pts = body.get("q_pts")  # list of 5 ints/null, or None
     total_override = body.get("total_override")  # int or None
 
@@ -405,6 +467,9 @@ def api_score_delete():
     if uid is None:
         return jsonify({"error": "not signed in"}), 401
     date = (request.args.get("date") or _today())
+    err = _validate_score_date(date)
+    if err:
+        return jsonify({"error": err}), 400
     conn = get_conn()
     conn.execute(
         "DELETE FROM daily_scores WHERE user_id = ? AND game_date = ?", (uid, date)

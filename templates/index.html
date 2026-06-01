@@ -450,6 +450,29 @@
     margin-left: 6px; opacity: 0.7; font-weight: 400; font-size: 12px;
   }
 
+  /* History list */
+  .hist-list { display: flex; flex-direction: column; gap: 8px; }
+  .hist-row {
+    display: flex; align-items: center; gap: 12px;
+    width: 100%; text-align: left;
+    background: #fff7e6; border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px;
+    font: inherit; color: inherit; cursor: pointer;
+    transition: border-color 0.12s;
+  }
+  .hist-row:hover { border-color: rgba(0,0,0,0.12); }
+  .hist-row:focus-visible { outline: 2px solid var(--accent-dim); outline-offset: 2px; }
+  .hist-row .hist-date { font-weight: 600; }
+  .hist-row .hist-total {
+    margin-left: auto; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .hist-row.unlogged .hist-total { color: var(--muted); font-weight: 500; }
+  .hist-row .hist-cta {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--accent);
+    min-width: 34px; text-align: right;
+  }
+
   /* Logged-in welcome */
   .welcome { text-align: center; }
   .welcome .hello { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
@@ -465,8 +488,10 @@
        "signed in as" muted text below that. */
     .topbar { padding: 10px 12px; gap: 8px 12px; }
     .topbar h2 { font-size: 17px; }
-    /* Push nav to its own centered row beneath the title/avatar. */
-    .topbar .nav { order: 5; flex-basis: 100%; justify-content: center; display: flex; }
+    /* Push nav to its own centered row beneath the title/avatar. With four
+       tabs, allow wrapping and tighten the buttons so they fit narrow phones. */
+    .topbar .nav { order: 5; flex-basis: 100%; justify-content: center; display: flex; flex-wrap: wrap; }
+    .nav button { padding: 6px 11px; font-size: 13px; }
 
     .section { padding: 16px 14px; }
     .section h3 { font-size: 15px; }
@@ -526,11 +551,14 @@
 const root = document.getElementById("root");
 let currentUser = null;
 let mode = "login";          // auth tab
-let appView = "leaderboard"; // "score" | "leaderboard" | "compare"
-let scoreMode = "perq";      // "perq" | "total"
+let appView = "leaderboard"; // "score" | "leaderboard" | "compare" | "history"
+let scoreMode = "perq";      // "perq" | "total" — Score tab (today)
 let lbView = "daily";        // "daily" | "total" | "average" | "category"
 let lbCategory = null;       // selected category for the Category sub-tab
 let compareState = { users: null, days: 7 };  // users=null means "select all on first load"
+let historyDays = [];        // cached /api/history payload, used by the score-editor modal
+let editDate = null;         // game_date currently open in the score-editor modal
+let editScoreMode = "perq";  // "perq" | "total" — score-editor modal
 
 const escape = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 const $ = (id) => document.getElementById(id);
@@ -571,6 +599,13 @@ function formatLocalDate(dateString) {
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
   return d.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
 }
+// Compact "Sun · May 31" form used in the History list.
+function formatHistDate(dateString) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString);
+  if (!m) return dateString;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+}
 
 async function api(method, url, body) {
   const opts = { method, headers: {"Content-Type": "application/json"} };
@@ -579,6 +614,100 @@ async function api(method, url, body) {
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || "request failed");
   return d;
+}
+
+/* ---------- SCORE FORM (shared by Score tab + History editor) ---------- */
+
+/* Builds the per-question grid + "just total" forms. `prefix` namespaces all
+   element ids so the same markup can appear twice in the document at once
+   (the Score tab uses "" → same ids as before; the editor modal uses "h-"). */
+function scoreFormHTML(prefix, score, questions, mode) {
+  return `
+    <div class="tabs" role="tablist" style="max-width: 320px;">
+      <button data-smode-for="${prefix}" data-smode="perq"  class="${mode === 'perq'  ? 'active' : ''}">Per question</button>
+      <button data-smode-for="${prefix}" data-smode="total" class="${mode === 'total' ? 'active' : ''}">Just total</button>
+    </div>
+
+    <div id="${prefix}score-form-perq" style="${mode === 'perq' ? '' : 'display:none'}">
+      <div class="q-grid">
+        ${[1,2,3,4,5].map(n => {
+          const q = questions.find(x => x.number === n);
+          const v = score ? score[`q${n}_pts`] : null;
+          return `
+            <div class="q-cell">
+              <div class="q-num">Q${n}</div>
+              <div class="q-cat">${escape(q?.category || "")}</div>
+              <input id="${prefix}q${n}" class="score-cell" type="number" min="0" max="3" inputmode="numeric"
+                     value="${v ?? ""}" placeholder="0">
+            </div>
+          `;
+        }).join("")}
+      </div>
+      <div class="live-total">Computed total: <strong id="${prefix}live-total">0</strong> / 15</div>
+    </div>
+
+    <div id="${prefix}score-form-total" style="${mode === 'total' ? '' : 'display:none'}">
+      <div class="total-row">
+        <label for="${prefix}total-input">Total</label>
+        <input id="${prefix}total-input" type="number" min="0" max="15" inputmode="numeric"
+               value="${score && score.total_override !== null ? score.total_override : ''}"
+               placeholder="0 – 15">
+        <span class="hint">/ 15</span>
+      </div>
+    </div>`;
+}
+
+// Wire the mode tabs + live-total recompute for a rendered score form.
+function wireScoreForm(prefix, onModeChange) {
+  for (const b of document.querySelectorAll(`[data-smode-for="${prefix}"]`)) {
+    b.addEventListener("click", () => switchScoreMode(prefix, b.dataset.smode, onModeChange));
+  }
+  for (const n of [1,2,3,4,5]) {
+    const el = $(prefix + "q" + n);
+    if (el) el.addEventListener("input", () => recomputeLiveTotal(prefix));
+  }
+  recomputeLiveTotal(prefix);
+}
+
+function switchScoreMode(prefix, m, onModeChange) {
+  if (prefix === "") scoreMode = m; else editScoreMode = m;
+  $(prefix + "score-form-perq").style.display  = m === "perq"  ? "" : "none";
+  $(prefix + "score-form-total").style.display = m === "total" ? "" : "none";
+  for (const b of document.querySelectorAll(`[data-smode-for="${prefix}"]`)) {
+    b.classList.toggle("active", b.dataset.smode === m);
+  }
+  if (onModeChange) onModeChange(m);
+}
+
+function recomputeLiveTotal(prefix) {
+  let total = 0;
+  for (const n of [1,2,3,4,5]) {
+    const el = $(prefix + "q" + n);
+    if (!el) continue;
+    const v = parseInt(el.value, 10);
+    if (Number.isFinite(v) && v >= 0 && v <= 3) total += v;
+  }
+  const lt = $(prefix + "live-total");
+  if (lt) lt.textContent = String(total);
+}
+
+// Read + validate a score form into a PUT /api/score payload. Throws on bad input.
+function readScorePayload(prefix, mode) {
+  if (mode === "perq") {
+    const vals = [1,2,3,4,5].map(n => {
+      const raw = $(prefix + "q" + n).value.trim();
+      if (raw === "") return 0;
+      const v = parseInt(raw, 10);
+      if (!Number.isFinite(v) || v < 0 || v > 3) throw new Error(`Q${n} must be 0–3`);
+      return v;
+    });
+    return { q_pts: vals, total_override: null };
+  }
+  const raw = $(prefix + "total-input").value.trim();
+  if (raw === "") throw new Error("Enter a total");
+  const v = parseInt(raw, 10);
+  if (!Number.isFinite(v) || v < 0 || v > 15) throw new Error("Total must be 0–15");
+  return { q_pts: null, total_override: v };
 }
 
 /* ---------- AUTH VIEW ---------- */
@@ -668,6 +797,7 @@ async function renderApp() {
           <button data-view="score"       class="${appView === 'score'       ? 'active' : ''}">Score</button>
           <button data-view="leaderboard" class="${appView === 'leaderboard' ? 'active' : ''}">Leaderboard</button>
           <button data-view="compare"     class="${appView === 'compare'     ? 'active' : ''}">Compare</button>
+          <button data-view="history"     class="${appView === 'history'     ? 'active' : ''}">History</button>
         </nav>
         ${avatarHTML(currentUser, { button: true, id: "topbar-avatar" })}
       </div>
@@ -678,38 +808,7 @@ async function renderApp() {
           ? `Saved ${escape(formatLocalDateTime(score.updated_at))} — edit anytime.`
           : "Record one score per day. Either tap a value per question, or just enter your total."}</div>
 
-        <div class="tabs" role="tablist" style="max-width: 320px;">
-          <button data-smode="perq"  class="${scoreMode === 'perq'  ? 'active' : ''}">Per question</button>
-          <button data-smode="total" class="${scoreMode === 'total' ? 'active' : ''}">Just total</button>
-        </div>
-
-        <div id="score-form-perq"  style="${scoreMode === 'perq'  ? '' : 'display:none'}">
-          <div class="q-grid">
-            ${[1,2,3,4,5].map(n => {
-              const q = questions.find(x => x.number === n);
-              const v = score ? score[`q${n}_pts`] : null;
-              return `
-                <div class="q-cell">
-                  <div class="q-num">Q${n}</div>
-                  <div class="q-cat">${escape(q?.category || "")}</div>
-                  <input id="q${n}" class="score-cell" type="number" min="0" max="3" inputmode="numeric"
-                         value="${v ?? ""}" placeholder="0">
-                </div>
-              `;
-            }).join("")}
-          </div>
-          <div class="live-total">Computed total: <strong id="live-total">0</strong> / 15</div>
-        </div>
-
-        <div id="score-form-total" style="${scoreMode === 'total' ? '' : 'display:none'}">
-          <div class="total-row">
-            <label for="total-input">Total</label>
-            <input id="total-input" type="number" min="0" max="15" inputmode="numeric"
-                   value="${score && score.total_override !== null ? score.total_override : ''}"
-                   placeholder="0 – 15">
-            <span class="hint">/ 15</span>
-          </div>
-        </div>
+        ${scoreFormHTML("", score, questions, scoreMode)}
 
         <div class="actions">
           <button class="submit" id="save-btn">Save score</button>
@@ -735,11 +834,23 @@ async function renderApp() {
         <div id="compare-body"></div>
       </div>
 
+      <div class="card section" id="history-card" style="${appView === 'history' ? '' : 'display:none'}">
+        <h3>History</h3>
+        <div class="desc">Catch up on the last 7 days. Tap a day to add or edit your score.</div>
+        <div id="history-body"></div>
+      </div>
+
     </div>
     <div class="modal-overlay" id="profile-modal">
       <div class="modal-card" id="profile-modal-card">
         <button class="modal-close" id="profile-close" aria-label="Close">×</button>
         <div id="profile-body"></div>
+      </div>
+    </div>
+    <div class="modal-overlay" id="score-modal">
+      <div class="modal-card" id="score-modal-card">
+        <button class="modal-close" id="score-modal-close" aria-label="Close">×</button>
+        <div id="score-modal-body"></div>
       </div>
     </div>
   `;
@@ -749,22 +860,20 @@ async function renderApp() {
   $("profile-modal").addEventListener("click", (e) => {
     if (e.target.id === "profile-modal") closeProfile();
   });
+  $("score-modal-close").addEventListener("click", closeScoreEditor);
+  $("score-modal").addEventListener("click", (e) => {
+    if (e.target.id === "score-modal") closeScoreEditor();
+  });
   for (const b of root.querySelectorAll('[data-view]')) {
     b.addEventListener("click", () => switchAppView(b.dataset.view));
-  }
-  for (const b of root.querySelectorAll('[data-smode]')) {
-    b.addEventListener("click", () => switchScoreMode(b.dataset.smode));
   }
   for (const b of root.querySelectorAll('[data-lb]')) {
     b.addEventListener("click", () => { lbView = b.dataset.lb; renderLeaderboard(lbDaily, lbTotal, lbAvg); });
   }
-  for (const n of [1,2,3,4,5]) {
-    $("q" + n).addEventListener("input", recomputeLiveTotal);
-  }
+  wireScoreForm("");
   $("save-btn").addEventListener("click", onSave);
   const clr = $("clear-btn"); if (clr) clr.addEventListener("click", onDelete);
 
-  recomputeLiveTotal();
   renderLeaderboard(lbDaily, lbTotal, lbAvg);
 }
 
@@ -776,25 +885,9 @@ function switchAppView(v) {
   $("score-card").style.display       = v === "score"       ? "" : "none";
   $("leaderboard-card").style.display = v === "leaderboard" ? "" : "none";
   $("compare-card").style.display     = v === "compare"     ? "" : "none";
+  $("history-card").style.display     = v === "history"     ? "" : "none";
   if (v === "compare") loadCompare();
-}
-
-function switchScoreMode(m) {
-  scoreMode = m;
-  $("score-form-perq").style.display  = m === "perq"  ? "" : "none";
-  $("score-form-total").style.display = m === "total" ? "" : "none";
-  for (const b of root.querySelectorAll('[data-smode]')) {
-    b.classList.toggle("active", b.dataset.smode === m);
-  }
-}
-
-function recomputeLiveTotal() {
-  let total = 0;
-  for (const n of [1,2,3,4,5]) {
-    const v = parseInt($("q" + n).value, 10);
-    if (Number.isFinite(v) && v >= 0 && v <= 3) total += v;
-  }
-  $("live-total").textContent = String(total);
+  if (v === "history") loadHistory();
 }
 
 async function onSave() {
@@ -802,23 +895,7 @@ async function onSave() {
   errEl.textContent = "";
   const btn = $("save-btn"); btn.disabled = true;
   try {
-    let payload;
-    if (scoreMode === "perq") {
-      const vals = [1,2,3,4,5].map(n => {
-        const raw = $("q" + n).value.trim();
-        if (raw === "") return 0;
-        const v = parseInt(raw, 10);
-        if (!Number.isFinite(v) || v < 0 || v > 3) throw new Error(`Q${n} must be 0–3`);
-        return v;
-      });
-      payload = { q_pts: vals, total_override: null };
-    } else {
-      const raw = $("total-input").value.trim();
-      if (raw === "") throw new Error("Enter a total");
-      const v = parseInt(raw, 10);
-      if (!Number.isFinite(v) || v < 0 || v > 15) throw new Error("Total must be 0–15");
-      payload = { q_pts: null, total_override: v };
-    }
+    const payload = readScorePayload("", scoreMode);
     await api("PUT", "/api/score", payload);
     // Re-render: pulls the saved values + refreshed leaderboards.
     await renderApp();
@@ -1037,6 +1114,97 @@ async function loadCompare() {
       loadCompare();
     });
   }
+}
+
+/* ---------- HISTORY VIEW + SCORE EDITOR ---------- */
+
+async function loadHistory() {
+  const body = $("history-body");
+  body.innerHTML = '<div class="empty" style="color:var(--muted);padding:24px 0;text-align:center">Loading…</div>';
+
+  const data = await api("GET", "/api/history");
+  historyDays = data.days;  // today first
+
+  body.innerHTML = `
+    <div class="hist-list">
+      ${historyDays.map((d, i) => {
+        const logged = d.score != null;
+        const total = logged ? d.score.effective_total : null;
+        const label = i === 0 ? "Today" : escape(formatHistDate(d.game_date));
+        return `
+          <button class="hist-row ${logged ? '' : 'unlogged'}" type="button" data-hist-date="${escape(d.game_date)}">
+            <span class="hist-date">${label}</span>
+            <span class="hist-total">${logged ? `${total} / 15` : "Not logged"}</span>
+            <span class="hist-cta">${logged ? "Edit" : "Add"}</span>
+          </button>`;
+      }).join("")}
+    </div>`;
+
+  for (const b of body.querySelectorAll('[data-hist-date]')) {
+    b.addEventListener("click", () => openScoreEditor(b.dataset.histDate));
+  }
+}
+
+function openScoreEditor(date) {
+  const day = historyDays.find(d => d.game_date === date);
+  if (!day) return;
+  editDate = date;
+  editScoreMode = (day.score && day.score.total_override !== null) ? "total" : "perq";
+
+  const noCats = day.questions.length === 0;
+  const body = $("score-modal-body");
+  body.innerHTML = `
+    <h3 style="margin:0 0 4px;font-size:16px">Your score <span class="date">${escape(formatLocalDate(date))}</span></h3>
+    <div class="desc">${day.score
+      ? `Saved ${escape(formatLocalDateTime(day.score.updated_at))} — edit anytime.`
+      : "No score logged for this day yet."}${noCats ? " Categories weren't recorded for this day." : ""}</div>
+    ${scoreFormHTML("h-", day.score, day.questions, editScoreMode)}
+    <div class="actions">
+      <button class="submit" id="h-save-btn">Save score</button>
+      ${day.score ? '<button class="ghost" id="h-clear-btn">Delete</button>' : ''}
+    </div>
+    <div class="err" id="h-score-err"></div>
+  `;
+
+  wireScoreForm("h-");
+  $("h-save-btn").addEventListener("click", onEditorSave);
+  const clr = $("h-clear-btn"); if (clr) clr.addEventListener("click", onEditorDelete);
+
+  $("score-modal").classList.add("open");
+}
+
+function closeScoreEditor() {
+  $("score-modal").classList.remove("open");
+  editDate = null;
+}
+
+// After editing a past/today score, rebuild the app (so today's Score tab +
+// leaderboards stay in sync) and re-open the History list.
+async function refreshAfterEdit() {
+  closeScoreEditor();
+  await renderApp();
+  if (appView === "history") await loadHistory();
+}
+
+async function onEditorSave() {
+  const errEl = $("h-score-err");
+  errEl.textContent = "";
+  const btn = $("h-save-btn"); btn.disabled = true;
+  try {
+    const payload = readScorePayload("h-", editScoreMode);
+    payload.game_date = editDate;
+    await api("PUT", "/api/score", payload);
+    await refreshAfterEdit();
+  } catch (e) {
+    errEl.textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
+async function onEditorDelete() {
+  if (!confirm("Delete this day's score?")) return;
+  await fetch(`/api/score?date=${encodeURIComponent(editDate)}`, { method: "DELETE" });
+  await refreshAfterEdit();
 }
 
 /* ---------- PROFILE / STATS MODAL ---------- */
